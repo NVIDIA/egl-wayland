@@ -155,6 +155,17 @@ EGLint wlEglWaitFrameSync(WlEglSurface *surface)
         ret = wl_display_dispatch_queue(display->nativeDpy, queue);
     }
 
+    /*
+     * With swap interval 0 there is no frame callback, so the loop above does
+     * not dispatch the surface queue. The per-surface dmabuf feedback object
+     * lives on this queue and each undispatched format_table event holds an
+     * fd, so drain whatever the app's own dispatch has already read. This does
+     * not block on the compositor.
+     */
+    if (queue) {
+        wl_display_dispatch_queue_pending(display->nativeDpy, queue);
+    }
+
     return EGL_SUCCESS;
 }
 
