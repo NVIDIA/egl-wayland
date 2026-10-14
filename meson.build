@@ -1,5 +1,5 @@
 project('wayland-eglstream', 'c',
-        version : '1.1.24',
+        version : '1.1.25',
         default_options : [
           'buildtype=debugoptimized',
           'c_std=gnu99',
