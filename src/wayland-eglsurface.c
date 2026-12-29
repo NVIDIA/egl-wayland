@@ -1105,54 +1105,10 @@ static const struct wl_buffer_listener stream_local_buffer_listener = {
 };
 
 /*
- * Export a syncfd from the timeline at the specified point and make an
- * EGLSyncKHR out of it.  We can then pass this eglsync to releaseImageNV and
- * it will wait for the release point to signal before releasing the image back
- * to the screen.
- */
-static EGLSyncKHR
-get_release_sync(WlEglDisplay *display, WlEglStreamImage *image)
-{
-    EGLDisplay          dpy         = display->devDpy->eglDisplay;
-    WlEglPlatformData  *data        = display->data;
-    EGLSyncKHR          eglSync     = EGL_NO_SYNC_KHR;
-    int                 syncFd      = -1;
-    uint32_t            tmpSyncobj;
-    EGLint              attribs[3];
-
-
-    /* Import our acquire syncfd at a new acquire point */
-    if (drmSyncobjCreate(display->drmFd, 0, &tmpSyncobj) != 0) {
-        return EGL_NO_SYNC_KHR;
-    }
-
-    if (drmSyncobjTransfer(display->drmFd, tmpSyncobj, 0,
-                           image->drmSyncobjHandle, image->releasePoint,
-                           0) != 0) {
-        goto destroy;
-    }
-
-    if (drmSyncobjExportSyncFile(display->drmFd, tmpSyncobj,
-                                 &syncFd) != 0) {
-        goto destroy;
-    }
-
-    attribs[0] = EGL_SYNC_NATIVE_FENCE_FD_ANDROID;
-    attribs[1] = syncFd;
-    attribs[2] = EGL_NONE;
-    eglSync = data->egl.createSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID,
-                                   attribs);
-destroy:
-    drmSyncobjDestroy(display->drmFd, tmpSyncobj);
-
-    return eglSync;
-}
-
-/*
  * We have committed a frame, and if we are using explicit sync
  * we will have registered a release point with the compositor.
  * The release point's fence didn't exist then, so we should check
- * for any available fences that we should trigger releasing
+ * for any signaled release points that we should trigger releasing
  * images back into the stream with.
  *
  * This will block if no available buffers have been released.
@@ -1161,8 +1117,6 @@ EGLBoolean
 wlEglSurfaceCheckReleasePoints(WlEglDisplay *display, WlEglSurface *surface)
 {
     WlEglPlatformData  *data        = display->data;
-    EGLDisplay          dpy         = display->devDpy->eglDisplay;
-    EGLSyncKHR          releaseSync = EGL_NO_SYNC_KHR;
     WlEglStreamImage   *image = NULL;
     WlEglStreamImage   *streamImages[MAX_IMAGES];
     uint32_t            syncobjs[MAX_IMAGES];
@@ -1199,7 +1153,7 @@ wlEglSurfaceCheckReleasePoints(WlEglDisplay *display, WlEglSurface *surface)
     }
 
     /*
-     * Wait for at least one release point to have a fence. We need to block here
+     * Wait for at least one release point to signal. We need to block here
      * since the streams internal code expects to have at least one buffer placed
      * back on the release (internally called returns) queue.
      *
@@ -1216,14 +1170,24 @@ wlEglSurfaceCheckReleasePoints(WlEglDisplay *display, WlEglSurface *surface)
     timeout = numSyncPoints >= 3 ? INT64_MAX : 0;
 
     /*
-     * The Linux docs say that DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE should be
-     * used to wait for a fence to appear without waiting on the fence itself.
-     * Note that there are some bugs with older kernels where this may not
-     * signal correctly.
+     * Wait for the release point itself to signal, not only for its fence to
+     * become available, and then hand the image back to the stream without a
+     * release EGLSyncKHR.
+     *
+     * Passing a native fence EGLSyncKHR to streamReleaseImage leaks file
+     * descriptors: the driver keeps its own copy of the sync_file with the
+     * stream image and replaces it on the next release, but never closes the
+     * last copy of each image when the stream is destroyed. Every surface
+     * reallocation (resize, popup or tooltip creation and destruction) thus
+     * leaked one sync_file per swapchain image, until long-lived clients such
+     * as plasmashell exhausted RLIMIT_NOFILE and froze in eglSwapBuffers.
+     *
+     * WAIT_FOR_SUBMIT also covers release points whose fence has not been
+     * attached yet. A timeout is still the only error we expect here.
      */
     if (drmSyncobjTimelineWait(display->drmFd, syncobjs, syncPoints,
                            numSyncPoints, timeout,
-                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                            &firstSignaled) != 0) {
         /* A timeout is the only type of error we expect here */
 #ifdef ETIME
@@ -1234,24 +1198,15 @@ wlEglSurfaceCheckReleasePoints(WlEglDisplay *display, WlEglSurface *surface)
 
     image = streamImages[firstSignaled];
 
-    /* Try to get a release point for the first available buffer.  */
-    releaseSync = get_release_sync(display, image);
-    if (releaseSync == EGL_NO_SYNC_KHR) {
-        goto end;
-    }
-
     /*
-     * Pass our newly created release EGLSyncKHR to our eglstream, it
-     * will wait for it to signal before it releases the image back to
-     * the stream. Note that wl_buffer.release means nothing with
+     * The compositor has finished with this buffer, so it can go back to the
+     * stream right away. Note that wl_buffer.release means nothing with
      * linux-drm-syncobj-v1.
      */
     ret = data->egl.streamReleaseImage(display->devDpy->eglDisplay,
                                        surface->ctx.eglStream,
                                        image->eglImage,
-                                       releaseSync);
-    /* releaseImage makes a copy, so we destroy ours here */
-    data->egl.destroySync(dpy, releaseSync);
+                                       EGL_NO_SYNC_KHR);
 
     /*
      * If we succesfully released the image, Clear our release point so we
