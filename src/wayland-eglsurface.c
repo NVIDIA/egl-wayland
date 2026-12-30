@@ -3102,13 +3102,13 @@ EGLSurface wlEglCreateStreamProducerSurfaceHook(EGLDisplay dpy,
         goto fail;
     }
 
-    surface->wlEglDpy = display;
-    surface->eglConfig = config;
+    if (!wlEglInitializeSurfaceCommon(display, surface, config)) {
+        err = EGL_BAD_ALLOC;
+        goto fail;
+    }
+
     surface->ctx.eglSurface = surf;
     surface->ctx.isOffscreen = EGL_TRUE;
-    surface->refCount = 1;
-    surface->isDestroyed = EGL_FALSE;
-    wl_list_init(&surface->oldCtxList);
 
     wl_list_insert(&display->wlEglSurfaceList, &surface->link);
     pthread_mutex_unlock(&display->mutex);
